@@ -1,0 +1,116 @@
+name: Test
+
+# Deliberately NOT on every push/PR. This is a gate you invoke: manual
+# dispatch for a chosen ref, or a throwaway `ci-*` tag. A release must never
+# be the first time this config is exercised, and testing must never require
+# cutting a release -- which is why this file exists separately from
+# `release.yml` rather than being a job inside it.
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Ref to test (branch, tag or SHA). Defaults to the caller's ref."
+        required: false
+        type: string
+  push:
+    tags:
+      - "ci-*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # A dependency resolution failure should look like one, not like a
+  # spurious network flake retried into a timeout.
+  CARGO_NET_RETRY: 2
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # Linux and Windows both: this crate targets BMCs from an operator's
+        # workstation, and Windows is where it is actually developed.
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --all-targets --locked
+
+      - name: Test
+        run: cargo test --locked
+
+      # Denied, not merely reported: a warning nobody fails on is a warning
+      # nobody fixes.
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Rustdoc
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+  leak-check:
+    name: No credentials or private paths in tracked files
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+
+      # The test host and its credentials are never tracked.
+      - name: Assert no host address or credential is tracked
+        shell: bash
+        run: |
+          set -euo pipefail
+          fail=0
+
+          # A literal IPv4 in a tracked file. The docs use <idrac>
+          # placeholders precisely so this can be a hard rule.
+          #
+          # Each octet must actually be 0-255. A naive ([0-9]{1,3}\.){3}
+          # matches the iDRAC FIRMWARE VERSION -- `7.00.00.184` is four
+          # dot-separated numbers too -- and that false positive failed the
+          # first real run of this job. Requiring a valid octet excludes it,
+          # because `00` with a leading zero is not one.
+          octet='(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+          if git grep -nEI "(^|[^0-9.])${octet}\.${octet}\.${octet}\.${octet}([^0-9.]|$)" -- \
+               ':!CHANGELOG.md' ':!*.lock' > /tmp/ips.txt; then
+            echo "::error::literal IP address in a tracked file:"
+            cat /tmp/ips.txt
+            fail=1
+          fi
+
+          # An env var assigned an actual value rather than a placeholder.
+          if git grep -nEI 'IDRAC_(PASSWORD|USER|HOST)=[^.<$"[:space:]]' > /tmp/creds.txt; then
+            echo "::error::credential-shaped assignment in a tracked file:"
+            cat /tmp/creds.txt
+            fail=1
+          fi
+
+          exit $fail
+
+      # One line ending, LF, everywhere -- including on Windows. A mixed
+      # file defeats diffs and hides real changes in whitespace churn.
+      - name: Assert every tracked file is LF
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git ls-files --eol | grep -v 'i/lf' > /tmp/eol.txt; then
+            echo "::error::tracked files are not LF in the index:"
+            cat /tmp/eol.txt
+            exit 1
+          fi
+          echo "all tracked files are i/lf"

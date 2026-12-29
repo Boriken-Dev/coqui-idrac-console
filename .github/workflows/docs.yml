@@ -1,0 +1,65 @@
+name: Docs
+
+# Builds the API documentation independently of a release tag -- manual
+# dispatch (e.g. after fixing a docs-only issue without cutting a new
+# release) or automatically when docs-affecting files land on main.
+#
+# BUILDS, does not deploy. The output is a run artifact and there is no
+# Pages job: a Pages site on this plan is public whatever the repository's
+# visibility, and `cargo doc` embeds the full annotated source, so deploying
+# would publish an all-rights-reserved crate. See the upload step.
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "src/**"
+      - "docs/**"
+      - "README.md"
+      - "AGENTS.md"
+      - "Cargo.toml"
+      - ".github/workflows/docs.yml"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  docs-build:
+    name: Build documentation site
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+      # `cargo doc` writes target/doc with no index.html at the root, so a
+      # reader opening the artifact lands on a directory listing. Redirect
+      # to the crate's own front page.
+      - name: Add a root redirect to the crate page
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '<meta http-equiv="refresh" content="0; url=coqui_idrac_console/index.html">' \
+            > target/doc/index.html
+          # Kept for the day this is published again: Pages runs Jekyll by
+          # default, which skips paths beginning with an underscore.
+          touch target/doc/.nojekyll
+
+      # Uploaded as an ordinary artifact, NOT to Pages. See the header.
+      - name: Upload documentation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs
+          path: target/doc

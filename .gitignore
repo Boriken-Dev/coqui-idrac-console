@@ -1,0 +1,30 @@
+# Category rule: ignore every dotfile/dotdir at the repo root, then re-include
+# the few that must be tracked. A category beats a list.
+/.*
+!/.gitignore
+!/.gitattributes
+# Re-included only because CI exists; the category rule above would
+# otherwise swallow it silently, and a workflow that is not tracked does
+# not run.
+!/.github/
+
+# Personal / per-machine overrides are never committed.
+*.local.*
+local.*
+
+# Rust build output. This crate has no workspace above it, so cargo writes
+# `target/` here (checked with `cargo metadata`, not assumed).
+/target/
+
+# Python build output
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Captured artefacts from probing real hardware
+*.png
+*.pcap
+*.pcapng

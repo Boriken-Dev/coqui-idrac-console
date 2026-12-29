@@ -1,0 +1,151 @@
+name: Release
+
+# Runs when a version tag (e.g. v0.1.0, v0.1.0-rc.1) is pushed. Not wired to
+# push/PR events on branches -- this is a release gate, not general CI. Use
+# `test.yml` for that.
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo build --all-targets --locked
+      - name: Test
+        run: cargo test --locked
+      - name: Clippy
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+  # Docs are built but NOT published -- see `docs.yml`'s header for why
+  # (a Pages site on this plan cannot restrict viewers, and rustdoc embeds
+  # the full source of an all-rights-reserved crate). They are attached to
+  # the run as an artifact instead.
+  #
+  # Still deliberately off the release object's dependency chain: a
+  # docs-only problem must never block a release that already passed tests.
+  docs-build:
+    name: Build documentation site
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build API documentation
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --no-deps --locked
+
+      - name: Add a root redirect to the crate page
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo '<meta http-equiv="refresh" content="0; url=coqui_idrac_console/index.html">' \
+            > target/doc/index.html
+          touch target/doc/.nojekyll
+
+      # An ordinary artifact, NOT a Pages deploy -- see `docs.yml`'s header.
+      - name: Upload documentation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs
+          path: target/doc
+
+  github-release:
+    name: Create GitHub Release
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      # `ubuntu-latest` bundles Python regardless of project language, so
+      # this scraper is identical across every repo here rather than
+      # reimplemented per language.
+      - name: Extract this version's CHANGELOG section
+        shell: python
+        run: |
+          import pathlib
+          import re
+          import sys
+
+          tag = "${{ github.ref_name }}"
+          version = tag[1:] if tag.startswith("v") else tag  # v0.1.0-rc.1 -> 0.1.0-rc.1
+
+          changelog = pathlib.Path("CHANGELOG.md").read_text(encoding="utf-8")
+          # Stop before the next "## [version]" heading, or before the
+          # trailing "[version]: https://..." reference-link block at the
+          # end of the file (only relevant when this tag is the oldest
+          # tracked release, so there's no next heading to stop at).
+          match = re.search(
+              rf"^## \[{re.escape(version)}\][^\n]*\n(.*?)(?=^## \[|^\[[^\]]+\]:\s|\Z)",
+              changelog,
+              re.DOTALL | re.MULTILINE,
+          )
+          if not match:
+              sys.exit(f"No CHANGELOG.md section found for version {version!r}")
+          pathlib.Path("release_notes.md").write_text(match.group(1).strip() + "\n", encoding="utf-8")
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          # Pinned to the tagged commit. Left unset this defaults to the
+          # repository's default branch, so a release created before a branch
+          # rename keeps pointing at a branch that no longer exists and every
+          # later release fails at note generation with `Invalid
+          # target_commitish` -- a message naming neither the branch nor the
+          # release object.
+          target_commitish: ${{ github.sha }}
+          # A repo that pushes commits directly (no PR flow) gets a thin or
+          # empty auto-generated "What's Changed" on every release, not just
+          # the first -- the scraped CHANGELOG.md section is the real notes.
+          # generate_release_notes still runs and appends its own
+          # "Full Changelog: <compare link>" line after body_path's content.
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          body_path: release_notes.md
+
+  # No publish job, and no packaging job either.
+  #
+  # `Cargo.toml` carries `publish = false` and this crate has no licence, so
+  # there is deliberately nothing to push to a registry.
+  #
+  # There is also no `.crate` artifact attached to the release, and that is
+  # a limitation rather than a choice: `cargo package` **always** rewrites a
+  # `git` dependency into a registry one when it generates the packaged
+  # manifest, then resolves it. `coqui-vnc` is unpublished, so
+  # that resolution fails with "no matching package named `coqui-vnc` found
+  # / location searched: crates.io index" -- and `--no-verify` does not
+  # help, because the rewrite happens before the verify step it skips.
+  #
+  # Measured, not assumed: the job existed, ran, and failed exactly there.
+  # A `.crate` of a private crate nobody can install from a registry would
+  # have been of little use anyway; the release object and the docs site
+  # are the deliverable. If this crate ever gains a licence and a published
+  # dependency, restore the job -- it was correct apart from this.
